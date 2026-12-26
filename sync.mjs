@@ -1,4 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
+import { chromium } from 'playwright';
 
 const REMAX_URL = 'https://remax.com.tr/tr/danisman/41459-955/mesut-sabudak?tab=portfoylerim';
 
@@ -42,19 +43,22 @@ function parseListings(html) {
 }
 
 async function run() {
-  const res = await fetch(REMAX_URL, {
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (compatible; MesutSabudakCRM/1.0)',
-      'Accept-Language': 'tr-TR,tr;q=0.9'
-    }
+  const browser = await chromium.launch({ headless: true });
+  const page = await browser.newPage({
+    locale: 'tr-TR',
+    userAgent:
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
   });
-  if (!res.ok) throw new Error(`RE/MAX HTTP ${res.status}`);
 
-  const html = await res.text();
+  await page.goto(REMAX_URL, { waitUntil: 'networkidle', timeout: 60000 });
+  await page.waitForTimeout(4000);
+  const html = await page.content();
+  await browser.close();
+
   const remoteListings = parseListings(html);
 
   if (remoteListings.length === 0) {
-    console.log('İlan ayrıştırılamadı (sayfa JS ile yükleniyor olabilir). Silme yapılmadı.');
+    console.log('İlan ayrıştırılamadı (link yapısı farklı olabilir). Silme yapılmadı.');
     return;
   }
 
