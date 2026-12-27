@@ -15,14 +15,12 @@ const supabase = createClient(
 function extractPrice(text) {
   if (!text) return null;
 
-  // 1) "5.700.000 ₺", "5.700.000 TL", "5,700,000 TRY"
   const afterMatch = text.match(/(\d{1,3}(?:[.,]\d{3})+|\d{4,9})\s*(?:₺|TL|TRY)/i);
   if (afterMatch) {
     const num = Number(afterMatch[1].replace(/[.,]/g, ''));
     if (num >= 1000) return num;
   }
 
-  // 2) "₺ 5.700.000", "TL 5.700.000"
   const beforeMatch = text.match(/(?:₺|TL|TRY)\s*(\d{1,3}(?:[.,]\d{3})+|\d{4,9})/i);
   if (beforeMatch) {
     const num = Number(beforeMatch[1].replace(/[.,]/g, ''));
@@ -59,7 +57,6 @@ function parseListings(rawItems) {
     const price = extractPrice(cardText) ?? extractPrice(linkText);
     const roomMatch = cardText.match(/\b(\d\+\d)\b/);
     const areaMatch = cardText.match(/(\d{2,5})\s*m[²2]/i);
-
     const title = (linkText.length >= 6 ? linkText : cardText).slice(0, 140) || `RE/MAX Portföy #${externalId}`;
 
     listings.push({
@@ -87,7 +84,6 @@ async function run() {
   });
 
   let rawItems = [];
-  let pageTitle = '';
 
   try {
     const page = await browser.newPage({
@@ -101,8 +97,7 @@ async function run() {
     await page.goto(REMAX_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
     await page.waitForTimeout(8000);
 
-    pageTitle = await page.title();
-    console.log('Sayfa başlığı:', pageTitle);
+    console.log('Sayfa başlığı:', await page.title());
 
     rawItems = await page.evaluate(() => {
       const priceRe = /(?:TL|₺|TRY)/i;
@@ -116,9 +111,81 @@ async function run() {
           if (!el) break;
 
           const text = (el.innerText || el.textContent || '').trim();
-          // Tüm sayfayı yutmaması için sınır
           if (text.length > 1500) break;
 
-          // Aynı kutu içinde birden fazla farklı ilan linki varsa dur
-          const distinctListingLinks = new Set(
-            Array.from(el.querySelectorAll('a[href]'))
+          const links = el.querySelectorAll('a[href]');
+          const unique = {};
+          for (let j = 0; j < links.length; j++) {
+            const h = links[j].getAttribute('href') || '';
+            if (h.includes('/portfoy/') || h.includes('/ilan/')) {
+              unique[h.split('?')[0]] = true;
+            }
+          }
+          if (Object.keys(unique).length > 1) break;
+
+          best = text;
+          if (priceRe.test(text)) break;
+        }
+
+        return best;
+      }
+
+      const allLinks = document.querySelectorAll('a[href]');
+      const out = [];
+      for (let i = 0; i < allLinks.length; i++) {
+        const a = allLinks[i];
+        out.push({
+          href: a.getAttribute('href'),
+          text: a.innerText || a.textContent || '',
+          cardText: getCardText(a)
+        });
+      }
+      return out;
+    });
+
+    console.log('Sayfadaki toplam link sayısı:', rawItems.length);
+  } finally {
+    await browser.close();
+  }
+
+  const remoteListings = parseListings(rawItems);
+
+  if (remoteListings.length === 0) {
+    console.log('İlan ayrıştırılamadı. Silme yapılmadı.');
+    return;
+  }
+
+  const withPriceCount = remoteListings.filter((x) => x.price !== null).length;
+  console.log(`Toplam ilan: ${remoteListings.length}, Fiyatı yakalanan: ${withPriceCount}`);
+
+  const { error: upsertError } = await supabase
+    .from('portfolios')
+    .upsert(remoteListings, { onConflict: 'external_id' });
+  if (upsertError) throw new Error(`Supabase ekleme/güncelleme hatası: ${upsertError.message}`);
+
+  const remoteIds = new Set(remoteListings.map((i) => i.external_id));
+  const { data: existing, error: fetchError } = await supabase
+    .from('portfolios')
+    .select('id, external_id')
+    .eq('source', 'remax_sync');
+  if (fetchError) throw new Error(`Supabase okuma hatası: ${fetchError.message}`);
+
+  const toDeleteIds = (existing || [])
+    .filter((row) => !remoteIds.has(row.external_id))
+    .map((row) => row.id);
+
+  if (toDeleteIds.length > 0) {
+    const { error: deleteError } = await supabase
+      .from('portfolios')
+      .delete()
+      .in('id', toDeleteIds);
+    if (deleteError) throw new Error(`Supabase silme hatası: ${deleteError.message}`);
+  }
+
+  console.log(`BAŞARILI -> Senkronize edildi: ${remoteListings.length}, Silindi: ${toDeleteIds.length}`);
+}
+
+run().catch((err) => {
+  console.error('HATA DETAYI:', err.message || err);
+  process.exit(1);
+});
