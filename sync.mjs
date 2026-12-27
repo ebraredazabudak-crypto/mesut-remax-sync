@@ -12,11 +12,31 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
 
-function parseListings(rawLinks) {
+function extractPrice(text) {
+  if (!text) return null;
+
+  // 1) "3.450.000 TL", "3.450.000 ₺", "3,450,000 TRY"
+  const afterMatch = text.match(/(\d{1,3}(?:[.,]\d{3})+|\d{4,9})\s*(?:TL|₺|TRY)\b/i);
+  if (afterMatch) {
+    const num = Number(afterMatch[1].replace(/[.,]/g, ''));
+    if (num >= 1000) return num;
+  }
+
+  // 2) "₺ 3.450.000", "TL 3.450.000"
+  const beforeMatch = text.match(/(?:₺|TL|TRY)\s*(\d{1,3}(?:[.,]\d{3})+|\d{4,9})/i);
+  if (beforeMatch) {
+    const num = Number(beforeMatch[1].replace(/[.,]/g, ''));
+    if (num >= 1000) return num;
+  }
+
+  return null;
+}
+
+function parseListings(rawItems) {
   const listings = [];
   const seen = new Set();
 
-  for (const item of rawLinks) {
+  for (const item of rawItems) {
     const href = item.href || '';
     if (!href.includes('/portfoy/') && !href.includes('/ilan/')) continue;
 
@@ -33,16 +53,20 @@ function parseListings(rawLinks) {
     if (!externalId || seen.has(externalId) || externalId === 'portfoy' || externalId === 'portfoylerim') continue;
     seen.add(externalId);
 
-    const rawText = (item.text || '').replace(/\s+/g, ' ').trim();
-    const priceMatch = rawText.match(/(\d{1,3}(?:\.\d{3})+)\s*TL/i);
-    const roomMatch = rawText.match(/\b(\d\+\d)\b/);
-    const areaMatch = rawText.match(/(\d{2,4})\s*m[²2]/i);
+    const cardText = (item.cardText || item.text || '').replace(/\s+/g, ' ').trim();
+    const linkText = (item.text || '').replace(/\s+/g, ' ').trim();
+
+    const price = extractPrice(cardText) ?? extractPrice(linkText);
+    const roomMatch = cardText.match(/\b(\d\+\d)\b/);
+    const areaMatch = cardText.match(/(\d{2,5})\s*m[²2]/i);
+
+    const title = (linkText.length >= 6 ? linkText : cardText).slice(0, 140) || `RE/MAX Portföy #${externalId}`;
 
     listings.push({
       external_id: externalId,
       source: 'remax_sync',
-      title: rawText.slice(0, 140) || `RE/MAX Portföy #${externalId}`,
-      price: priceMatch ? Number(priceMatch[1].replace(/\./g, '')) : null,
+      title,
+      price,
       currency: 'TL',
       rooms: roomMatch ? roomMatch[1] : null,
       area_sqm: areaMatch ? `${areaMatch[1]} m²` : null,
@@ -62,7 +86,7 @@ async function run() {
     args: ['--no-sandbox', '--disable-setuid-sandbox']
   });
 
-  let rawLinks = [];
+  let rawItems = [];
   let pageTitle = '';
 
   try {
@@ -75,35 +99,67 @@ async function run() {
 
     console.log('RE/MAX sayfası açılıyor...');
     await page.goto(REMAX_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
-
-    // Sayfanın ve portföy kartlarının yüklenmesi için bekle
     await page.waitForTimeout(8000);
+
     pageTitle = await page.title();
     console.log('Sayfa başlığı:', pageTitle);
 
-    rawLinks = await page.evaluate(() =>
-      Array.from(document.querySelectorAll('a[href]')).map((a) => ({
+    rawItems = await page.evaluate(() => {
+      const priceRe = /(?:TL|₺|TRY)/i;
+
+      function getCardText(a) {
+        let el = a;
+        let best = a.innerText || a.textContent || '';
+
+        for (let i = 0; i < 6; i++) {
+          el = el.parentElement;
+          if (!el) break;
+
+          const text = (el.innerText || el.textContent || '').trim();
+          // Tüm sayfayı yutmaması için sınır
+          if (text.length > 1500) break;
+
+          // Aynı kutu içinde birden fazla farklı ilan linki varsa dur
+          const distinctListingLinks = new Set(
+            Array.from(el.querySelectorAll('a[href]'))
+              .map((l) => l.getAttribute('href') || '')
+              .filter((h) => h.includes('/portfoy/') || h.includes('/ilan/'))
+              .map((h) => h.split('?')[0])
+          );
+          if (distinctListingLinks.size > 1) break;
+
+          best = text;
+          if (priceRe.test(text)) break;
+        }
+
+        return best;
+      }
+
+      return Array.from(document.querySelectorAll('a[href]')).map((a) => ({
         href: a.getAttribute('href'),
-        text: a.innerText || a.textContent || ''
-      }))
-    );
-    console.log('Sayfadaki toplam link sayısı:', rawLinks.length);
+        text: a.innerText || a.textContent || '',
+        cardText: getCardText(a)
+      }));
+    });
+
+    console.log('Sayfadaki toplam link sayısı:', rawItems.length);
   } finally {
     await browser.close();
   }
 
-  const remoteListings = parseListings(rawLinks);
+  const remoteListings = parseListings(rawItems);
 
   if (remoteListings.length === 0) {
     console.log('İlan ayrıştırılamadı (link formatı farklı olabilir veya bot engeli var). Silme yapılmadı.');
-    console.log(
-      'Örnek linkler:',
-      rawLinks
-        .map((l) => l.href)
-        .filter((h) => h && h.includes('portfoy'))
-        .slice(0, 10)
-    );
     return;
+  }
+
+  const withPriceCount = remoteListings.filter((x) => x.price !== null).length;
+  console.log(`Toplam ilan: ${remoteListings.length}, Fiyatı yakalanan: ${withPriceCount}`);
+
+  if (withPriceCount === 0) {
+    const sample = rawItems.find((i) => i.href && (i.href.includes('/portfoy/') || i.href.includes('/ilan/')));
+    console.log('Örnek kart metni:', sample ? (sample.cardText || sample.text).replace(/\s+/g, ' ').slice(0, 250) : 'yok');
   }
 
   const { error: upsertError } = await supabase
