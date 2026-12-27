@@ -15,14 +15,14 @@ const supabase = createClient(
 function extractPrice(text) {
   if (!text) return null;
 
-  // 1) "3.450.000 TL", "3.450.000 ₺", "3,450,000 TRY"
-  const afterMatch = text.match(/(\d{1,3}(?:[.,]\d{3})+|\d{4,9})\s*(?:TL|₺|TRY)\b/i);
+  // 1) "5.700.000 ₺", "5.700.000 TL", "5,700,000 TRY"
+  const afterMatch = text.match(/(\d{1,3}(?:[.,]\d{3})+|\d{4,9})\s*(?:₺|TL|TRY)/i);
   if (afterMatch) {
     const num = Number(afterMatch[1].replace(/[.,]/g, ''));
     if (num >= 1000) return num;
   }
 
-  // 2) "₺ 3.450.000", "TL 3.450.000"
+  // 2) "₺ 5.700.000", "TL 5.700.000"
   const beforeMatch = text.match(/(?:₺|TL|TRY)\s*(\d{1,3}(?:[.,]\d{3})+|\d{4,9})/i);
   if (beforeMatch) {
     const num = Number(beforeMatch[1].replace(/[.,]/g, ''));
@@ -122,74 +122,3 @@ async function run() {
           // Aynı kutu içinde birden fazla farklı ilan linki varsa dur
           const distinctListingLinks = new Set(
             Array.from(el.querySelectorAll('a[href]'))
-              .map((l) => l.getAttribute('href') || '')
-              .filter((h) => h.includes('/portfoy/') || h.includes('/ilan/'))
-              .map((h) => h.split('?')[0])
-          );
-          if (distinctListingLinks.size > 1) break;
-
-          best = text;
-          if (priceRe.test(text)) break;
-        }
-
-        return best;
-      }
-
-      return Array.from(document.querySelectorAll('a[href]')).map((a) => ({
-        href: a.getAttribute('href'),
-        text: a.innerText || a.textContent || '',
-        cardText: getCardText(a)
-      }));
-    });
-
-    console.log('Sayfadaki toplam link sayısı:', rawItems.length);
-  } finally {
-    await browser.close();
-  }
-
-  const remoteListings = parseListings(rawItems);
-
-  if (remoteListings.length === 0) {
-    console.log('İlan ayrıştırılamadı (link formatı farklı olabilir veya bot engeli var). Silme yapılmadı.');
-    return;
-  }
-
-  const withPriceCount = remoteListings.filter((x) => x.price !== null).length;
-  console.log(`Toplam ilan: ${remoteListings.length}, Fiyatı yakalanan: ${withPriceCount}`);
-
-  if (withPriceCount === 0) {
-    const sample = rawItems.find((i) => i.href && (i.href.includes('/portfoy/') || i.href.includes('/ilan/')));
-    console.log('Örnek kart metni:', sample ? (sample.cardText || sample.text).replace(/\s+/g, ' ').slice(0, 250) : 'yok');
-  }
-
-  const { error: upsertError } = await supabase
-    .from('portfolios')
-    .upsert(remoteListings, { onConflict: 'external_id' });
-  if (upsertError) throw new Error(`Supabase ekleme/güncelleme hatası: ${upsertError.message}`);
-
-  const remoteIds = new Set(remoteListings.map((i) => i.external_id));
-  const { data: existing, error: fetchError } = await supabase
-    .from('portfolios')
-    .select('id, external_id')
-    .eq('source', 'remax_sync');
-  if (fetchError) throw new Error(`Supabase okuma hatası: ${fetchError.message}`);
-
-  const toDeleteIds = (existing || [])
-    .filter((row) => !remoteIds.has(row.external_id))
-    .map((row) => row.id);
-
-  if (toDeleteIds.length > 0) {
-    const { error: deleteError } = await supabase
-      .from('portfolios')
-      .delete()
-      .in('id', toDeleteIds);
-    if (deleteError) throw new Error(`Supabase silme hatası: ${deleteError.message}`);
-  }
-
-  console.log(`BAŞARILI -> Senkronize edildi: ${remoteListings.length}, Silindi: ${toDeleteIds.length}`);
-}
-
-run().catch((err) => {
-  console.error('HATA DETAYI:', err.message || err);
-  process.exit(1);
-});
